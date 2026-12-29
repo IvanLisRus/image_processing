@@ -455,3 +455,93 @@ extern "C" EXPORT void apply_gamma_clahe_planar(
     cv::Mat out_mats[] = { dst_r, dst_g, dst_b };
     cv::split(rgb_mat, out_mats);
 }
+
+
+// ============================================================================
+// 9. OVERLAY CAM HEATMAP — наложение тепловой карты внимания (Grad-CAM / CAM)
+// ============================================================================
+// colormap_id (I32 / Enum в LabVIEW):
+//   0 = JET     (классическая радуга: синий -> зелёный -> красный)
+//   1 = TURBO   (улучшенная радуга без резких переходов, рекомендуется)
+//   2 = HOT     (чёрный -> красный -> жёлтый -> белый)
+//   3 = INFERNO (чёрный -> фиолетовый -> оранжевый -> жёлтый)
+//   4 = VIRIDIS (фиолетовый -> синий -> зелёный -> жёлтый)
+//   5 = PLASMA  (фиолетовый -> розовый -> жёлтый)
+//   6 = MAGMA   (чёрный -> фиолетовый -> розовый -> светло-жёлтый)
+//   7 = PARULA  (синий -> бирюзовый -> жёлтый)
+//   любое другое значение -> JET по умолчанию
+extern "C" EXPORT void overlay_cam_planar(
+    const uint8_t* in_r, const uint8_t* in_g, const uint8_t* in_b,
+    int32_t orig_w, int32_t orig_h,
+    const float* cam_data,
+    int32_t cam_w, int32_t cam_h,
+    uint8_t cam_alpha_u8,
+    int32_t colormap_id,
+    uint8_t* out_r, uint8_t* out_g, uint8_t* out_b
+) {
+    // 1. Защита от некорректных указателей и размеров
+    if (!in_r || !in_g || !in_b || !cam_data || !out_r || !out_g || !out_b) {
+        return;
+    }
+    if (orig_w <= 0 || orig_h <= 0 || cam_w <= 0 || cam_h <= 0) {
+        return;
+    }
+
+    // 2. Выбор цветовой палитры OpenCV
+    int cv_colormap = cv::COLORMAP_JET;
+    switch (colormap_id) {
+        case 0:  cv_colormap = cv::COLORMAP_JET;     break;
+        case 1:  cv_colormap = cv::COLORMAP_TURBO;   break;
+        case 2:  cv_colormap = cv::COLORMAP_HOT;     break;
+        case 3:  cv_colormap = cv::COLORMAP_INFERNO; break;
+        case 4:  cv_colormap = cv::COLORMAP_VIRIDIS; break;
+        case 5:  cv_colormap = cv::COLORMAP_PLASMA;  break;
+        case 6:  cv_colormap = cv::COLORMAP_MAGMA;   break;
+        case 7:  cv_colormap = cv::COLORMAP_PARULA;  break;
+        default: cv_colormap = cv::COLORMAP_JET;     break;
+    }
+
+    // 3. Расчет весов смешивания (0..100 -> 0.0..1.0)
+    uint8_t clamped_alpha = std::min<uint8_t>(cam_alpha_u8, 100);
+    double alpha = static_cast<double>(clamped_alpha) / 100.0;
+    double beta  = 1.0 - alpha;
+
+    // 4. Оборачиваем входную тепловую карту [cam_h x cam_w] (без копирования)
+    cv::Mat cam_float(cam_h, cam_w, CV_32FC1, const_cast<float*>(cam_data));
+
+    // 5. Приводим тепловую карту к разрешению входного изображения (если размеры отличаются)
+    cv::Mat cam_resized;
+    if (cam_w != orig_w || cam_h != orig_h) {
+        cv::resize(cam_float, cam_resized, cv::Size(orig_w, orig_h), 0, 0, cv::INTER_LINEAR);
+    } else {
+        cam_resized = cam_float;
+    }
+
+    // 6. Переводим [0.0 .. 1.0] -> [0 .. 255] (CV_8UC1) и применяем выбранную палитру
+    // Примечание: applyColorMap возвращает изображение в формате BGR!
+    cv::Mat cam_u8, heatmap_bgr;
+    cam_resized.convertTo(cam_u8, CV_8UC1, 255.0);
+    cv::applyColorMap(cam_u8, heatmap_bgr, cv_colormap);
+
+    // 7. Собираем входное изображение в BGR (порядок каналов: B, G, R)
+    cv::Mat in_bgr_channels[] = {
+        cv::Mat(orig_h, orig_w, CV_8UC1, const_cast<uint8_t*>(in_b)),
+        cv::Mat(orig_h, orig_w, CV_8UC1, const_cast<uint8_t*>(in_g)),
+        cv::Mat(orig_h, orig_w, CV_8UC1, const_cast<uint8_t*>(in_r))
+    };
+    cv::Mat src_bgr;
+    cv::merge(in_bgr_channels, 3, src_bgr);
+
+    // 8. Наложение тепловой карты на весь кадр: dst = src * beta + heatmap * alpha
+    cv::Mat blended_bgr;
+    cv::addWeighted(src_bgr, beta, heatmap_bgr, alpha, 0.0, blended_bgr);
+
+    // 9. Разбиваем результат обратно в планарные массивы LabVIEW (B, G, R -> out_b, out_g, out_r)
+    cv::Mat out_bgr_channels[] = {
+        cv::Mat(orig_h, orig_w, CV_8UC1, out_b),
+        cv::Mat(orig_h, orig_w, CV_8UC1, out_g),
+        cv::Mat(orig_h, orig_w, CV_8UC1, out_r)
+    };
+    cv::split(blended_bgr, out_bgr_channels);
+}
+
